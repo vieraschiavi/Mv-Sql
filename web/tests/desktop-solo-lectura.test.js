@@ -25,8 +25,8 @@ async function test(n, fn) {
 const { assertReadOnly } = require(
   path.join(__dirname, "..", "..", "desktop", "electron", "services", "engine.cjs"));
 
-function frena(sql) {
-  try { assertReadOnly(sql); return false; } catch { return true; }
+function frena(sql, motor) {
+  try { assertReadOnly(sql, motor); return false; } catch { return true; }
 }
 
 (async () => {
@@ -74,6 +74,45 @@ function frena(sql) {
                      "ALTER TABLE t ADD c INT", "GRANT ALL ON t TO x"]) {
       assert.ok(frena(s), `debería frenar: ${s}`);
     }
+  });
+
+  await test("un '--' o un '/*' adentro de un texto no tapa lo que viene después", () => {
+    // La regex sacaba comentarios antes que textos: borraba el DROP sin mirarlo.
+    assert.ok(frena("SELECT '--' DROP TABLE clientes", "sqlserver"));
+    assert.ok(frena("SELECT '--'; DELETE FROM clientes", "postgres"));
+    assert.ok(frena("SELECT '--', pg_read_file('/etc/passwd')", "postgres"));
+    assert.ok(frena("SELECT '/*' DELETE FROM clientes --*/'", "sqlserver"));
+  });
+
+  await test("cada motor cita distinto: barra, dólar, comillas dobles, corchetes, comentarios", () => {
+    assert.ok(frena("SELECT '\\'', load_file('/x'), '1'", "mysql"));
+    assert.ok(frena("SELECT E'\\'', pg_read_file('/x') --'", "postgres"));
+    assert.ok(frena("SELECT $$'$$, pg_read_file('/x'), $$'$$", "postgres"));
+    assert.ok(frena("SELECT 1 AS \"'\", pg_read_file('/x') AS \"'\"", "postgres"));
+    assert.ok(frena("SELECT 1 AS ['] DROP TABLE t SELECT 1 AS [']", "sqlserver"));
+    assert.ok(frena("SELECT /* /* */ ' */ 1; DROP TABLE t --'", "postgres"));
+    assert.ok(frena("SELECT 1 /*! INTO OUTFILE '/x' */", "mysql"));
+    assert.ok(frena("SELECT 1 --1 INTO OUTFILE '/x'", "mysql"));
+  });
+
+  await test("SQL Server encadena sin ';' y Postgres ejecuta SQL que va en un texto", () => {
+    assert.ok(frena("SELECT 1 SHUTDOWN", "sqlserver"));
+    assert.ok(frena("SELECT 1 BACKUP DATABASE x TO DISK = 'y'", "sqlserver"));
+    assert.ok(frena("SELECT query_to_xml('select 1', true, true, '')", "postgres"));
+  });
+
+  await test("lo legítimo sigue pasando con su motor", () => {
+    assert.ok(!frena("SELECT a -- hola; drop\nFROM t", "postgres"));
+    assert.ok(!frena("SELECT [kill rate], [set] FROM t", "sqlserver"));
+    assert.ok(!frena("SELECT 'C:\\' AS ruta, b FROM t", "sqlserver"));
+    assert.ok(!frena("SELECT \"it's\" FROM t", "mysql"));
+    assert.ok(!frena("SELECT a FROM t WHERE x = $1", "postgres"));
+  });
+
+  await test("db.run le pasa el motor a la barrera (y main no la saltea)", () => {
+    const db = require("fs").readFileSync(path.join(
+      __dirname, "..", "..", "desktop", "electron", "services", "db.cjs"), "utf8");
+    assert.ok(/assertReadOnly\(sql, current\.motor\)/.test(db));
   });
 
   console.log(`\n  ${pasadas} pasadas · ${falladas} falladas\n`);

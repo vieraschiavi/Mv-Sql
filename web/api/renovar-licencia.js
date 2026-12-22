@@ -29,6 +29,7 @@
 const { issueLicense, verifyLicense } = require("./_license.js");
 const { archivoLicencia } = require("./_licencia-archivo.js");
 const { limitar } = require("./_guard.js");
+const { esRecurrente } = require("./_products.js");
 
 /** Consulta el estado de una suscripción en MercadoPago. */
 async function traerPreapproval(id) {
@@ -98,7 +99,10 @@ module.exports = async (req, res) => {
     // Se re-emite con los datos de la suscripción viva, no con los del
     // token: si el cliente cambió de plan, lo que vale es lo que está
     // pagando ahora.
-    const [planSub, , emailSub] = String(sub.external_reference || "").split(":");
+    const [planSub, modoSub, emailSub] = String(sub.external_reference || "").split(":");
+    if (planSub && !esRecurrente(`${planSub}:${modoSub}`)) {
+      return res.status(409).json({ error: "La suscripción no es de MV SQL NLP." });
+    }
     const email = emailSub || sub.payer_email || lic.email || "";
     const plan = planSub || lic.plan;
     const nuevo = issueLicense({ email, plan, mode: "own_ai", paymentId: sub.id });

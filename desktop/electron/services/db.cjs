@@ -180,7 +180,7 @@ async function run(sql, limit = 5000) {
   // Antes solo el pipeline NL validaba; una consulta guardada con
   // "SELECT 1; DELETE\nFROM t" llegaba acá sin control y en SQL Server (que
   // acepta batches, sin readonly de sesión) borraba la tabla del cliente.
-  assertReadOnly(sql);
+  assertReadOnly(sql, current.motor);
   sql = applyLimit(sql, current.motor, limit);
   const t0 = Date.now();
   const { columns, rows } = await current.exec(sql);

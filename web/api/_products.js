@@ -64,4 +64,19 @@ function esRecurrente(clave) {
   return Object.prototype.hasOwnProperty.call(SUSCRIPCIONES, clave);
 }
 
-module.exports = { PRODUCTS, SUSCRIPCIONES, UNICOS, esRecurrente };
+const PLANES_CON_CREDITOS = ["personal", "profesional", "empresa"];
+
+/**
+ * true si `plan:modo` es algo que ESTE producto vende (o vendió: créditos).
+ *
+ * La misma cuenta de MercadoPago cobra otros productos, y sus pagos también
+ * vuelven "aprobados" con su propia referencia ("mensual", "pro:1712…"). Sin
+ * este control, el id de un pago barato de otro producto emitía una licencia
+ * de MV SQL NLP.
+ */
+function esReferenciaPropia(plan, modo) {
+  return Object.prototype.hasOwnProperty.call(PRODUCTS, `${plan}:${modo}`) ||
+    (modo === "credits" && PLANES_CON_CREDITOS.includes(plan));
+}
+
+module.exports = { PRODUCTS, SUSCRIPCIONES, UNICOS, esRecurrente, esReferenciaPropia };

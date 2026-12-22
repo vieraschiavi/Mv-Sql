@@ -246,8 +246,7 @@ ipcMain.handle("query:ask", async (_e, { question, ai, options }) => {
 });
 
 ipcMain.handle("query:run-sql", async (_e, { sql }) => {
-  engine.assertReadOnly(sql);
-  return db.run(sql, 5000);
+  return db.run(sql, 5000);          // db.run aplica la barrera de solo lectura, con el motor conectado
 });
 
 // Stored procedures y optimizador de CTE: solo desde el plan Profesional

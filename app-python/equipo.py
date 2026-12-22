@@ -24,8 +24,10 @@ import json
 import os
 import re
 import secrets
+import time
 from datetime import datetime
 
+from conectores import codigo_sql, variantes_sql
 from licencia import plan_licencia_vigente
 
 import rutas
@@ -165,15 +167,41 @@ def eliminar_usuario(nombre: str) -> None:
     guardar(cfg)
 
 
+# Freno a la fuerza bruta: un PIN de 4 dígitos son 10.000 combinaciones y en
+# modo servidor cualquiera de la red llega a la pantalla de entrada. En memoria
+# del proceso: alcanza, porque reiniciar la app es cosa del dueño de la máquina.
+INTENTOS_PIN = 5                 # fallos seguidos antes de hacer esperar
+ESPERA_PIN = 60                  # segundos del primer freno; se duplica por fallo
+ESPERA_PIN_MAX = 900             # tope: 15 minutos
+_fallos = {}                     # nombre en minúscula → (fallos seguidos, hasta cuándo)
+
+
+def espera_pin(nombre: str) -> int:
+    """Segundos que faltan para poder volver a probar el PIN de ese usuario."""
+    _, hasta = _fallos.get((nombre or "").lower(), (0, 0.0))
+    return max(0, int(hasta - time.monotonic() + 0.999))
+
+
 def autenticar(nombre: str, pin: str):
-    """Devuelve el usuario si el PIN es correcto, si no None."""
+    """Devuelve el usuario si el PIN es correcto, si no None.
+
+    Con el usuario frenado (`espera_pin` > 0) devuelve None sin mirar el PIN.
+    """
+    clave = (nombre or "").lower()
+    if espera_pin(clave):
+        return None
     for u in cargar()["usuarios"]:
-        if u["nombre"].lower() == (nombre or "").lower():
+        if u["nombre"].lower() == clave:
             esperado = u["pin"]
             calculado = _hash_pin(str(pin), u["sal"])
             # comparación en tiempo constante: no filtra el PIN por timing
             if secrets.compare_digest(esperado, calculado):
+                _fallos.pop(clave, None)
                 return u
+            n = _fallos.get(clave, (0, 0.0))[0] + 1
+            demora = (min(ESPERA_PIN * 2 ** min(n - INTENTOS_PIN, 10), ESPERA_PIN_MAX)
+                      if n >= INTENTOS_PIN else 0)
+            _fallos[clave] = (n, time.monotonic() + demora if demora else 0.0)
             return None
     return None
 
@@ -268,13 +296,154 @@ def puede_consultar_tablas(tablas_usadas, perm: dict) -> tuple:
     return (not prohibidas), prohibidas
 
 
-# CTEs definidos con WITH: son tablas "virtuales" de la propia consulta, no
-# tablas reales del esquema, así que no cuentan para el chequeo de permisos.
-_CTE = re.compile(r"(?:with|,)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+as\s*\(", re.IGNORECASE)
-_TABLA = re.compile(r"(?:from|join)\s+[\[`\"]?([a-zA-Z_][a-zA-Z0-9_.]*)", re.IGNORECASE)
+# ── Qué tablas toca un SQL ────────────────────────────────────────────
+# Se recorre el código palabra por palabra. Antes eran dos regex («FROM x»,
+# «JOIN x») y dejaban afuera «FROM clientes, sueldos», «FROM/**/sueldos»,
+# «FROM (sueldos)», «TABLE sueldos» y «WITH sueldos AS (SELECT * FROM sueldos)»,
+# donde el nombre del CTE tapaba a la tabla real.
+_PALABRA = re.compile(r"[^\W\d][\w$#]*|#[\w#]+|[(),.;{}]|[^\s\w]|\d[\w.]*")
+# Después de estas palabras viene una tabla.
+_ANTES_DE_TABLA = {"from", "join", "straight_join", "apply", "table"}
+# Estas cierran la lista de tablas de un FROM: una coma posterior ya no la sigue.
+_FIN_FROM = {"where", "group", "having", "order", "limit", "offset", "fetch", "union",
+             "intersect", "except", "minus", "window", "select", "for", "qualify"}
+# «FOR SYSTEM_TIME …» y «USE INDEX FOR JOIN|ORDER BY|GROUP BY (…)» van ADENTRO
+# de la lista de tablas: no la cierran.
+_FOR_DE_TABLA = {"system_time", "join", "order", "group"}
+_RESERVADAS = _ANTES_DE_TABLA | _FIN_FROM | {"on", "using", "as", "with", "in"}
+# Funciones que arman filas sin leer una tabla. Cualquier otra que aparezca
+# donde va una tabla cuenta como tabla: puede leer lo que quiera por dentro, y
+# en SQL Server «FROM sueldos (NOLOCK)» es la tabla, no una función.
+_FUNCION_SIN_TABLA = re.compile(
+    r"(?i)generate_series|generate_subscripts|unnest|openjson|string_split|"
+    r"string_to_table|regexp_split_to_table|jsonb?_\w+|xmltable")
+# FROM que no lee una tabla: EXTRACT(YEAR FROM x), TRIM(BOTH ' ' FROM x)…
+_FUNCION_CON_FROM = {"extract", "trim", "substring", "substr", "overlay", "position"}
+# Palabras que pueden venir pegadas a FROM/JOIN antes de la tabla.
+_SALTEAR = {"lateral", "only", "{", "oj"}
 
 
-def tablas_en_sql(sql: str) -> list:
+def _fuera_del_catalogo(partes, motor, base):
+    """«otra_base.dbo.clientes» no es la tabla `clientes` del catálogo."""
+    if len(partes) > 2:
+        return not base or partes[-3].lower() != base.lower()
+    if len(partes) == 2:
+        esquema = partes[0].lower()
+        if motor == "postgres":
+            return esquema != "public"
+        if motor == "mysql" and base:
+            return esquema != base.lower()
+    return False
+
+
+def _tablas_variante(sql, variante, motor, base):
+    toks = []                                    # (texto, citado)
+    for tipo, txt in codigo_sql(sql, variante):
+        if tipo == "cit":
+            toks.append((txt, True))
+        elif tipo == "lit":
+            toks.append(("", True))
+        else:
+            toks += [(m.group(), False) for m in _PALABRA.finditer(txt)]
+
+    def clave(j):
+        """La palabra en minúscula si es código sin citar; si no, ""."""
+        return toks[j][0].lower() if 0 <= j < len(toks) and not toks[j][1] else ""
+
+    def es_nombre(j):
+        return 0 <= j < len(toks) and bool(toks[j][0]) and (
+            toks[j][1] or toks[j][0][0].isalpha() or toks[j][0][0] in "_#")
+
+    # En PostgreSQL y MySQL un CTE sin RECURSIVE no se ve a sí mismo: adentro
+    # de su propio cuerpo ese nombre es la tabla real.
+    recursivo_implicito = variante in ("ansi", "tsql")
+    vistas = []
+    # Un nivel por paréntesis: espera tabla, sigue en el FROM, qué lo abrió,
+    # CTEs visibles, si el WITH es recursivo y el CTE que este paréntesis define.
+    def nivel(espera=False, funcion="", define=None):
+        return {"espera": espera, "from": espera, "funcion": funcion, "ctes": set(),
+                "recursivo": recursivo_implicito, "define": define}
+
+    pila = [nivel()]
+    i, n = 0, len(toks)
+    while i < n:
+        act, k = pila[-1], clave(i)
+        if k == "(":
+            if act["espera"]:
+                sub = clave(i + 1) in ("select", "with", "values", "table")
+                pila.append(nivel(espera=not sub))
+                act["espera"] = False
+            else:
+                pila.append(nivel(funcion=clave(i - 1)))
+            i += 1
+            continue
+        if k == ")":
+            if len(pila) > 1:
+                cerrado = pila.pop()
+                if cerrado["define"]:
+                    pila[-1]["ctes"].add(cerrado["define"])
+            i += 1
+            continue
+        if k == "recursive" and clave(i - 1) == "with":
+            act["recursivo"] = True
+        # «nombre [(cols)] AS [NOT] [MATERIALIZED] (» detrás de WITH o de una coma
+        if es_nombre(i) and not act["espera"] and clave(i - 1) in ("with", "recursive", ","):
+            j = i + 1
+            if clave(j) == "(":
+                while j < n and clave(j) != ")":
+                    j += 1
+                j += 1
+            if clave(j) == "as":
+                j += 1
+                while clave(j) in ("not", "materialized"):
+                    j += 1
+                if clave(j) == "(":
+                    cte = toks[i][0].lower()
+                    if act["recursivo"]:
+                        act["ctes"].add(cte)
+                    pila.append(nivel(define=cte))
+                    i = j + 1
+                    continue
+        if act["espera"]:
+            if k in _SALTEAR and es_nombre(i + 1):
+                i += 1
+                continue
+            act["espera"] = False
+            if es_nombre(i) and k not in _RESERVADAS:
+                partes, j = [toks[i][0]], i + 1
+                while clave(j) == ".":           # a..b (SQL Server) también vale
+                    if es_nombre(j + 1):
+                        partes.append(toks[j + 1][0])
+                        j += 2
+                    else:
+                        partes.append("")
+                        j += 1
+                if clave(j) != "(" or not _FUNCION_SIN_TABLA.fullmatch(partes[-1]):
+                    es_cte = len(partes) == 1 and any(
+                        partes[0].lower() in p["ctes"] for p in pila)
+                    nombre = (".".join(partes) if _fuera_del_catalogo(partes, motor, base)
+                              else partes[-1])
+                    if not es_cte and nombre not in vistas:
+                        vistas.append(nombre)
+                i = j
+                continue
+        if k in _ANTES_DE_TABLA and not (k == "apply" and clave(i - 1) not in ("cross", "outer")) \
+                and not (k == "join" and clave(i - 1) == "for"):
+            distinto = k == "from" and clave(i - 1) == "distinct" and clave(i - 2) in ("is", "not")
+            if not distinto and not (k == "from" and act["funcion"] in _FUNCION_CON_FROM):
+                act["espera"] = act["from"] = True
+        elif k == "in" and variante == "ansi" and es_nombre(i + 1):   # SQLite: «x IN sueldos»
+            act["espera"] = True
+        elif k == "," and act["from"]:
+            act["espera"] = True
+        elif k in _FIN_FROM and clave(i - 1) != "for" and not (
+                k == "for" and clave(i + 1) in _FOR_DE_TABLA):
+            act["from"] = False
+        i += 1
+    return vistas
+
+
+def tablas_en_sql(sql: str, motor: str = None, base: str = None) -> list:
     """Tablas que un SQL referencia de verdad (FROM/JOIN), sin los CTE.
 
     Es lo que hay que chequear contra los permisos: no alcanza con mirar
@@ -282,23 +451,30 @@ def tablas_en_sql(sql: str) -> list:
     una celda SQL de cuaderno la escribe el usuario a mano y puede nombrar
     cualquier tabla. Se extrae acá, en el módulo de permisos, para que el
     control sea el mismo venga el SQL de la IA o del teclado del usuario.
+
+    `motor` y `base` (los de la conexión) dicen cómo leer comillas y qué
+    esquema es el del catálogo; una tabla de otra base sale con su nombre
+    completo, así nunca pasa por la homónima permitida.
     """
-    if not sql:
-        return []
-    ctes = {c.lower() for c in _CTE.findall(sql)}
     vistas = []
-    for t in _TABLA.findall(sql):
-        simple = t.split(".")[-1]              # esquema.tabla -> tabla
-        if simple.lower() not in ctes and simple not in vistas:
-            vistas.append(simple)
+    for variante in variantes_sql(motor):
+        for t in _tablas_variante(sql or "", variante, motor, base):
+            if t not in vistas:
+                vistas.append(t)
     return vistas
 
 
-def puede_consultar_sql(sql: str, perm: dict) -> tuple:
+def conexion_de(motor_mvsql) -> tuple:
+    """(motor, base) de la conexión activa, para leer el SQL como lo lee ella."""
+    cx = getattr(motor_mvsql, "cx", None)
+    return getattr(cx, "motor", None), (getattr(cx, "params", None) or {}).get("base")
+
+
+def puede_consultar_sql(sql: str, perm: dict, motor: str = None, base: str = None) -> tuple:
     """(permitido, tablas_prohibidas) a partir del SQL crudo.
 
     Combina la extracción de tablas reales con el chequeo de permisos: es
     la barrera correcta para cualquier SQL que se vaya a ejecutar, sin
     depender de que quien llama sepa qué tablas toca.
     """
-    return puede_consultar_tablas(tablas_en_sql(sql), perm)
+    return puede_consultar_tablas(tablas_en_sql(sql, motor, base), perm)

@@ -160,6 +160,65 @@ def _():
     assert not ok and prohibidas == ["sueldos"], "el lector leyó una tabla prohibida"
 
 
+@test("BYPASS DE ROL: coma, comentario, paréntesis, TABLE, CTE homónimo y otra base")
+def _():
+    p = equipo.permisos(equipo.autenticar("Lucia", "5678"))      # ve cuotas y gestiones
+    for sql, motor in (
+            ("SELECT * FROM cuotas, sueldos", "sqlite"),
+            ("SELECT * FROM/**/sueldos", "sqlite"),
+            ("SELECT * FROM (sueldos)", "mysql"),
+            ("SELECT * FROM sueldos (NOLOCK)", "sqlserver"),
+            ("SELECT '--' AS x FROM cuotas, sueldos", "postgres"),
+            ("WITH x AS (TABLE sueldos) SELECT * FROM x", "postgres"),
+            ("WITH sueldos AS (SELECT * FROM sueldos) SELECT * FROM sueldos", "postgres"),
+            ("SELECT * FROM (WITH sueldos AS (SELECT 1) SELECT 1) q, sueldos", "postgres"),
+            ("SELECT * FROM rrhh.cuotas", "postgres"),
+            ("SELECT * FROM otra.dbo.cuotas", "sqlserver")):
+        ok, prohibidas = equipo.puede_consultar_sql(sql, p, motor, "cobranzas")
+        assert not ok and prohibidas, f"{motor}: {sql}"
+    for sql, motor in (
+            ("SELECT c.a, EXTRACT(YEAR FROM fecha) FROM cuotas c, gestiones g ORDER BY 1, 2", "postgres"),
+            ("WITH t AS (SELECT * FROM cuotas), u AS (SELECT * FROM t) SELECT * FROM u", "postgres"),
+            ("SELECT * FROM dbo.cuotas WITH (NOLOCK), cobranzas.dbo.gestiones", "sqlserver"),
+            ("SELECT * FROM cobranzas.cuotas", "mysql")):
+        ok, prohibidas = equipo.puede_consultar_sql(sql, p, motor, "cobranzas")
+        assert ok, f"{motor}: {sql} -> {prohibidas}"
+
+
+@test("el motor de IA no ejecuta un SQL que el rol no puede ver")
+def _():
+    from motor import MotorMVSQL
+
+    class Cx:
+        def ejecutar(self, *a, **k):
+            raise AssertionError("se ejecutó igual")
+
+    p = equipo.permisos(equipo.autenticar("Lucia", "5678"))
+    m = MotorMVSQL.__new__(MotorMVSQL)
+    m.cx = Cx()
+    m.autorizar = lambda sql: equipo.puede_consultar_sql(sql, p, "postgres")
+    r = {}
+    m._ejecutar_en(r, "SELECT * FROM sueldos", 10)
+    assert r["filas"] is None and "rol" in r["error"], r
+
+
+@test("FUERZA BRUTA: a los 5 PIN errados hay que esperar, aun con el PIN bueno")
+def _():
+    reloj = [1000.0]
+    real, equipo.time = equipo.time, type("T", (), {"monotonic": staticmethod(lambda: reloj[0])})
+    try:
+        for _i in range(equipo.INTENTOS_PIN):
+            assert equipo.autenticar("Lucia", "0000") is None
+        assert equipo.espera_pin("lucia") > 0
+        assert equipo.autenticar("Lucia", "5678") is None, "el freno no frenó"
+        assert equipo.autenticar("Martin", "4321") is not None, "frenó a otro usuario"
+        reloj[0] += equipo.ESPERA_PIN + 1
+        assert equipo.autenticar("Lucia", "5678") is not None
+        assert equipo.espera_pin("Lucia") == 0
+    finally:
+        equipo.time = real
+
+
 @test("tablas_en_sql: extrae FROM/JOIN reales y descarta los CTE")
 def _():
     ts = equipo.tablas_en_sql(

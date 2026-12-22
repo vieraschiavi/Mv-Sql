@@ -601,6 +601,9 @@ class MotorMVSQL:
     # clase, y no sólo en __init__, para que un motor armado a mano también los tenga.
     conocimiento = ""
     tablas_clave = ()
+    # Control de rol: sql -> (permitido, tablas_prohibidas). Lo pone la app; se
+    # mira ANTES de ejecutar, así ninguna fila prohibida se lee ni viaja a la IA.
+    autorizar = None
 
     def __init__(self, conexion, ia):
         """
@@ -838,6 +841,9 @@ SUPUESTOS: <si asumiste algo (interpretación de fechas, qué columna usar), lis
         """Ejecuta (solo lectura) y deja columnas/filas/error en `resultado`."""
         resultado.update(columnas=None, filas=None, sql_ejecutado=None, error=None,
                          recorte=None)
+        if self.autorizar and not self.autorizar(sql)[0]:
+            resultado["error"] = "La consulta usa tablas que tu rol no puede ver."
+            return
         try:
             cols, filas, sql_exec = self.cx.ejecutar(sql, limite=limite)
             # Si un tope de rol recortó, el conector deja el total real:

@@ -20,6 +20,8 @@ andan igual en SQLite, SQL Server, MySQL y PostgreSQL.
 
 import re
 
+from conectores import asegurar_solo_lectura
+
 # ──────────────────────────────────────────────────────────────
 # 1. Diagrama de relaciones (Mermaid: se dibuja sin dependencias)
 # ──────────────────────────────────────────────────────────────
@@ -179,6 +181,9 @@ def plan_de_ejecucion(conexion, sql: str):
     if not limpio:
         return [], []
     try:
+        # El EXPLAIN también se manda al servidor: «EXPLAIN SELECT 1; DELETE …»
+        # ejecuta el DELETE. Misma barrera que la consulta real.
+        asegurar_solo_lectura(limpio, motor)
         cur = getattr(conexion, '_con', None) or conexion.conn
         cur = cur.cursor()
         cur.execute(plantilla.format(sql=limpio))
