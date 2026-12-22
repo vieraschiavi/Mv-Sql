@@ -57,25 +57,34 @@ _PROHIBIDAS = re.compile(
     # Funciones de lectura/escritura del filesystem del server. Son SELECT
     # puros, así que la barrera vieja los dejaba pasar y filtraban /etc/passwd
     # o escribían archivos con las credenciales del cliente.
-    r"load_file|outfile|dumpfile|"                       # MySQL
-    r"pg_read_file|pg_read_binary_file|pg_ls_dir|lo_export|lo_import|"  # Postgres
-    r"openrowset|opendatasource|xp_cmdshell|"            # SQL Server
+    r"load_file|outfile|dumpfile|sys_exec|sys_eval|"     # MySQL
+    r"pg_read_\w+|pg_ls_\w+|pg_stat_file|"               # Postgres: archivos
+    r"lo_export|lo_import|"
+    # Postgres: funciones que ejecutan el SQL que reciben como TEXTO. Nada de
+    # lo que va adentro de ese texto se puede controlar, ni los permisos.
+    r"dblink\w*|(?:query|table|schema|database|cursor)_to_xml\w*|ts_stat|"
+    r"crosstab\w*|connectby|xpath_table|"
+    r"set_config|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|"
+    r"openrowset|opendatasource|openquery|xp_cmdshell|"  # SQL Server
+    r"load_extension|"                                   # SQLite
     r"utl_file|dbms_)"                                   # Oracle (por si acaso)
     r"\b"
     r"|\bxp_|\bsp_executesql",
     re.IGNORECASE,
 )
 
-# Los comentarios se sacan antes de mirar el SQL: "DELETE/**/FROM" o un
-# "--" que esconda medio statement no deben poder tapar una operación.
+# SQL Server no necesita ';' para encadenar sentencias: «SELECT 1 SHUTDOWN» es
+# un batch válido. Estas son palabras reservadas de T-SQL: sin corchetes no
+# pueden ser una columna, así que ahí no hay falso positivo posible.
+_PROHIBIDAS_TSQL = re.compile(
+    r"\b(backup|restore|dbcc|kill|deny|shutdown|reconfigure|waitfor|writetext|"
+    r"updatetext|setuser|trigger|declare|set)\b", re.IGNORECASE)
+
+
+# Versión rápida para ENTENDER un SQL (control_resultado busca los JOIN con
+# esto). NO sirve como barrera: ver codigo_sql() más abajo.
 _COMENTARIO_BLOQUE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _COMENTARIO_LINEA = re.compile(r"--[^\n]*")
-
-# Literal de texto SQL: comilla simple, con '' como comilla escapada adentro.
-# Se reemplaza por una cadena vacía ('') ANTES de buscar operaciones y ';':
-# así "SELECT ';' AS sep" o "SELECT 'algo into algo'" no disparan la alarma
-# (eran falsos positivos), y a la vez nada de lo que un atacante esconda
-# DENTRO de un string puede evadir la barrera — no lo mira.
 _LITERAL = re.compile(r"'(?:[^']|'')*'")
 
 
@@ -87,7 +96,127 @@ def _sin_literales(sql):
     return _LITERAL.sub("''", sql)
 
 
-def asegurar_solo_lectura(sql):
+# ── Lectura del SQL carácter por carácter ─────────────────────────────
+# Antes se sacaban los comentarios con una regex y DESPUÉS los literales, y ese
+# orden se podía dar vuelta: en «SELECT '--' DROP TABLE clientes» el «--» está
+# adentro de un texto, pero la regex lo tomaba por comentario y borraba el DROP
+# antes de mirarlo. SQL Server lo ejecutaba. La única forma de saber qué es
+# texto, qué es comentario y qué es código es leer de izquierda a derecha, y
+# con las reglas del motor: cada uno cita distinto.
+#
+# Variantes: "ansi" (SQLite), "tsql", "postgres", "mysql" y "mysql_sin_barra"
+# (MySQL con NO_BACKSLASH_ESCAPES: ahí la barra invertida no escapa).
+_VARIANTES = {
+    "sqlite": ("ansi",),
+    "sqlserver": ("tsql",),
+    "fabric": ("tsql",),
+    "postgres": ("postgres",),
+    "mysql": ("mysql", "mysql_sin_barra"),
+}
+_TODAS = ("ansi", "tsql", "postgres", "mysql", "mysql_sin_barra")
+_DOLAR = re.compile(r"\$(?:[^\W\d]\w*)?\$")
+
+
+def variantes_sql(motor=None):
+    """Cómo hay que leer el SQL de ese motor. Sin motor, de todas las formas."""
+    return _VARIANTES.get(motor, _TODAS)
+
+
+def _fin_cita(sql, i, cierre, barra):
+    """Índice siguiente al cierre de la cita que empieza en i (o el final)."""
+    n = len(sql)
+    j = i + 1
+    while j < n:
+        if barra and sql[j] == "\\":
+            j += 2
+        elif sql[j] == cierre:
+            if sql[j + 1:j + 2] != cierre:
+                return j + 1
+            j += 2                               # comilla duplicada = escapada
+        else:
+            j += 1
+    return n
+
+
+def _fin_comentario(sql, i, anidado):
+    """Índice siguiente al «*/» del comentario que empieza en i (o el final)."""
+    n, j, nivel = len(sql), i + 2, 1
+    while j < n:
+        if sql.startswith("*/", j):
+            nivel, j = nivel - 1, j + 2
+            if not nivel:
+                return j
+        elif anidado and sql.startswith("/*", j):
+            nivel, j = nivel + 1, j + 2
+        else:
+            j += 1
+    return n
+
+
+def codigo_sql(sql, variante="ansi"):
+    """[(tipo, texto)] con lo que el motor lee como código.
+
+    Tipos: "cod" (código tal cual), "cit" (identificador citado, sin las
+    comillas) y "lit" (un texto: su contenido no se devuelve). Los
+    comentarios salen como un espacio.
+    """
+    mysql = variante.startswith("mysql")
+    barra = variante == "mysql"
+    salida, n, i, ini = [], len(sql), 0, 0
+
+    def cortar(hasta):
+        if hasta > ini:
+            salida.append(("cod", sql[ini:hasta]))
+
+    while i < n:
+        c = sql[i]
+        pieza = None
+        if c == "'":
+            previo = sql[i - 1:i].lower() if i else ""
+            suelta = not re.match(r"\w", sql[i - 2:i - 1] if i > 1 else " ")
+            escapa = barra or (variante == "postgres" and previo == "e" and suelta)
+            fin, pieza = _fin_cita(sql, i, "'", escapa), ("lit", "")
+        elif c == '"' or (c == "`" and variante not in ("postgres", "tsql")):
+            fin = _fin_cita(sql, i, c, barra and c == '"')
+            pieza = ("cit", sql[i + 1:fin - 1].replace(c * 2, c))
+        elif c == "[" and variante in ("ansi", "tsql"):
+            fin = _fin_cita(sql, i, "]", False) if variante == "tsql" else (sql.find("]", i) + 1 or n)
+            pieza = ("cit", sql[i + 1:fin - 1])
+        elif sql.startswith("/*", i):
+            fin, pieza = _fin_comentario(sql, i, variante in ("tsql", "postgres")), ("cod", " ")
+        elif (sql.startswith("--", i) and (not mysql or i + 2 >= n or sql[i + 2] <= " ")) or \
+                (c == "#" and mysql):
+            fin = sql.find("\n", i)
+            fin, pieza = (n if fin < 0 else fin), ("cod", " ")
+        elif c == "$" and variante == "postgres" and not re.match(r"\w", sql[i - 1:i] or " "):
+            m = _DOLAR.match(sql, i)
+            if m:
+                cierre = sql.find(m.group(), m.end())
+                fin, pieza = (n if cierre < 0 else cierre + len(m.group())), ("lit", "")
+        if pieza is None:
+            i += 1
+            continue
+        cortar(i)
+        salida.append(pieza)
+        i = ini = fin
+    cortar(n)
+    return salida
+
+
+def _para_buscar(piezas, con_citados=True):
+    """El código como texto, con los literales vacíos y sin signos en lo citado."""
+    partes = []
+    for tipo, txt in piezas:
+        if tipo == "cod":
+            partes.append(txt)
+        elif tipo == "lit":
+            partes.append("''")
+        else:
+            partes.append('"' + (re.sub(r"[^\w\s]", " ", txt) if con_citados else "") + '"')
+    return "".join(partes)
+
+
+def asegurar_solo_lectura(sql, motor=None):
     """Barrera de solo-lectura, en el punto de ejecución.
 
     Antes esto vivía solo en motor.py (el orquestador). Cualquier camino
@@ -96,16 +225,33 @@ def asegurar_solo_lectura(sql):
     control. Ahora la regla se aplica acá, que es por donde pasan todos
     los caminos sin excepción.
 
+    `motor` dice cómo leer comillas y comentarios. Sin motor se lee de todas
+    las formas y alcanza con que UNA encuentre algo prohibido.
+
     Lanza SQLNoPermitido si el SQL no es una lectura pura.
     """
     if not sql or not sql.strip():
         raise SQLNoPermitido("La consulta está vacía.")
+    for variante in variantes_sql(motor):
+        _asegurar_variante(sql, variante)
+    return True
 
-    limpio = _sin_comentarios(sql).strip()
+
+def _asegurar_variante(sql, variante):
+    # «/*! … */» y «/*M! … */» parecen comentarios y MySQL/MariaDB los EJECUTA.
+    if variante.startswith("mysql") and re.search(r"/\*M?!", sql):
+        raise SQLNoPermitido(
+            "No se permiten comentarios ejecutables («/*! … */»).")
+    # U&"p\0067_read_file": un nombre escrito con códigos no se puede revisar.
+    if variante == "postgres" and re.search(r"(?i)\bu&\"", sql):
+        raise SQLNoPermitido(
+            "No se permiten identificadores escritos con códigos Unicode (U&).")
+
+    piezas = codigo_sql(sql, variante)
     # Sobre la versión sin literales se buscan ';' y operaciones: un ';' o un
     # 'into' escondido dentro de un string de datos ni ayuda a un atacante ni
     # debe frenar una consulta legítima que solo lo lleva como texto.
-    sin_lit = _sin_literales(limpio)
+    sin_lit = _para_buscar(piezas).strip()
 
     # Un solo statement: un ";" con algo después es encadenamiento
     # ("SELECT 1; DROP TABLE x"). El ";" final suelto es inofensivo.
@@ -119,12 +265,13 @@ def asegurar_solo_lectura(sql):
             "SELECT o WITH.")
 
     hallada = _PROHIBIDAS.search(sin_lit)
+    if not hallada and variante == "tsql":
+        hallada = _PROHIBIDAS_TSQL.search(_para_buscar(piezas, con_citados=False))
     if hallada:
         raise SQLNoPermitido(
             f"Operación no permitida: '{hallada.group(0).strip()}'. "
             "MV SQL NLP nunca modifica tu base de datos.")
 
-    return True
 
 MOTORES = {
     "sqlite":    {"nombre": "SQLite (archivo)",   "dialecto": "SQLite"},
@@ -402,7 +549,7 @@ class ConexionBD:
         está acá, en el punto de ejecución, y no solo en motor.py. Vale
         igual con o sin tope.
         """
-        asegurar_solo_lectura(sql)
+        asegurar_solo_lectura(sql, self.motor)
         tope = tope_filas(limite)
         original = sql
         # Con tope se pide UNA fila de más: que vuelva es la prueba de que
@@ -459,7 +606,7 @@ class ConexionBD:
         razón) se recorre el cursor contando de a bloques, sin guardar las
         filas. Todo pasa por la misma barrera de solo lectura.
         """
-        asegurar_solo_lectura(sql)
+        asegurar_solo_lectura(sql, self.motor)
         # Sin tocar comentarios ni literales (sacarlos podría cambiar un
         # '--' dentro de un texto). Los saltos de línea alrededor alcanzan
         # para que un comentario de línea final no se coma el paréntesis.
@@ -472,7 +619,7 @@ class ConexionBD:
             try:
                 cur = self._con.cursor()
                 a_correr = q if q else base
-                asegurar_solo_lectura(a_correr)
+                asegurar_solo_lectura(a_correr, self.motor)
                 if params:
                     cur.execute(a_correr, tuple(params))
                 else:

@@ -197,6 +197,17 @@ async function test(nombre, fn) {
     assert.strictEqual(r.statusCode, 400);
   });
 
+  await test("EL PAGO DE OTRO PRODUCTO de la misma cuenta NO emite licencia", async () => {
+    // «plan:timestamp» es la referencia de otro producto cobrado con la misma
+    // cuenta: antes emitía una licencia de MV SQL NLP con ese "modo".
+    for (const ref of ["profesional:1712000000000", "pro:usd:x@y.com", "constructor:credits:x@y.com"]) {
+      pagoSimulado = { status: "approved", id: 561, external_reference: ref };
+      const r = await llamar(verificarYEmitir, { method: "GET", query: { payment_id: 561 } });
+      assert.strictEqual(r.statusCode, 400, `emitió licencia con la referencia «${ref}»`);
+      assert.ok(!r.body.token);
+    }
+  });
+
   console.log("\n== 3. Descarga protegida ==");
 
   await test("rechaza descarga sin licencia", async () => {

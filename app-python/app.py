@@ -168,6 +168,7 @@ T = {
         "login_titulo": "Iniciar sesión", "login_usuario": "Usuario",
         "login_pin": "PIN", "login_entrar": "Entrar", "login_salir": "Salir",
         "login_error": "Usuario o PIN incorrecto.",
+        "login_espera": "Demasiados intentos con ese usuario. Probá de nuevo en {seg} segundos.",
         "login_ayuda": "Esta instalación tiene control de acceso por usuario. Cada consulta queda registrada.",
         "sin_permiso": "No tenés permiso para consultar: {tablas}. El intento quedó registrado.",
         "sin_exportar": "Tu rol no permite exportar datos. Pedile a un administrador que te cambie el rol.",
@@ -399,6 +400,7 @@ T = {
         "login_titulo": "Sign in", "login_usuario": "User",
         "login_pin": "PIN", "login_entrar": "Sign in", "login_salir": "Sign out",
         "login_error": "Wrong user or PIN.",
+        "login_espera": "Too many attempts for that user. Try again in {seg} seconds.",
         "login_ayuda": "This installation has per-user access control. Every query is logged.",
         "sin_permiso": "You don't have permission to query: {tablas}. The attempt was logged.",
         "sin_exportar": "Your role can't export data. Ask an administrator to change your role.",
@@ -624,6 +626,7 @@ T = {
         "login_titulo": "Entrar", "login_usuario": "Usuário",
         "login_pin": "PIN", "login_entrar": "Entrar", "login_salir": "Sair",
         "login_error": "Usuário ou PIN incorreto.",
+        "login_espera": "Muitas tentativas com esse usuário. Tente de novo em {seg} segundos.",
         "login_ayuda": "Esta instalação tem controle de acesso por usuário. Cada consulta fica registrada.",
         "sin_permiso": "Você não tem permissão para consultar: {tablas}. A tentativa foi registrada.",
         "sin_exportar": "Seu perfil não permite exportar dados. Peça a um administrador para alterar seu perfil.",
@@ -1519,7 +1522,8 @@ def _pestana_control(df, r, t, motor, perm):
     else:
         st.caption(t["ctl_joins_ayuda"])
         if st.button(t["ctl_verificar"], key="btn_control_joins"):
-            ok, prohibidas = equipo.puede_consultar_sql(sql_r, perm)
+            ok, prohibidas = equipo.puede_consultar_sql(
+                sql_r, perm, *equipo.conexion_de(motor))
             quien = dict(usuario=perm.get("nombre_usuario") or "(sin usuario)",
                          rol=perm.get("rol", ""), pregunta="[control] joins", sql=sql_r)
             if not ok:
@@ -1622,7 +1626,8 @@ with st.sidebar:
             else:
                 auditoria.registrar(usuario=_quien, pregunta="(inicio de sesión)",
                                     resultado="rechazado", detalle="PIN incorrecto")
-                st.error(t["login_error"])
+                _seg = equipo.espera_pin(_quien)
+                st.error(t["login_espera"].format(seg=_seg) if _seg else t["login_error"])
         st.caption(t["login_ayuda"])
         st.stop()
 
@@ -1771,6 +1776,8 @@ with st.sidebar:
             from motor import RecuperadorEsquema
             m.fichas = catalogo_a_fichas(m.catalogo)
             m.recuperador = RecuperadorEsquema(m.fichas)
+            m.autorizar = lambda sql: equipo.puede_consultar_sql(
+                sql, PERM, *equipo.conexion_de(m))
         return m
 
     def _motor_sqlite(ruta_db):
@@ -2266,7 +2273,8 @@ if ss.cuaderno_activo:
             # cualquier tabla escribiendo 'SELECT * FROM salarios' en una
             # celda. El recorte de catálogo solo limita lo que la IA GENERA,
             # no lo que se tipea en un cuaderno.
-            _ok_c, _prohib_c = equipo.puede_consultar_sql(_cont, PERM)
+            _ok_c, _prohib_c = equipo.puede_consultar_sql(
+                _sqlp, PERM, *equipo.conexion_de(fuente.motor(ss)))
             if not _ok_c:
                 st.error(t["sin_permiso"].format(tablas=", ".join(_prohib_c)))
                 auditoria.registrar(
@@ -2331,7 +2339,8 @@ if ejecutar and pregunta:
             # solo trae tablas permitidas: la comprobación era una tautología
             # que siempre daba OK. Ahora se extraen las tablas del SQL emitido.
             ok_perm, prohibidas = equipo.puede_consultar_sql(
-                r_.get("sql_ejecutado") or r_.get("sql", ""), PERM)
+                r_.get("sql_ejecutado") or r_.get("sql", ""), PERM,
+                *equipo.conexion_de(fuente.motor(ss)))
             if not ok_perm:
                 auditoria.registrar(
                     usuario=PERM["nombre_usuario"] or "(sin usuario)", rol=PERM["rol"],

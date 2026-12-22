@@ -105,6 +105,13 @@ function licenciaSub({ vencida = false } = {}) {
     assert.ok(!r.body.token, "le dio licencia nueva a alguien que canceló");
   });
 
+  await test("la suscripción de OTRO producto no renueva ésta", async () => {
+    subFalsa = { id: ID_SUB, status: "authorized", external_reference: "mensual" };
+    const r = await llamar(renovar, { token: licenciaSub() });
+    assert.strictEqual(r.statusCode, 409);
+    assert.ok(!r.body.token);
+  });
+
   await test("una suscripción pausada tampoco", async () => {
     subFalsa = { id: ID_SUB, status: "paused",
                  external_reference: "profesional:suscripcion:x@y.com" };

@@ -20,6 +20,7 @@
 const { client, Payment } = require("./_mp.js");
 const { issueLicense } = require("./_license.js");
 const { limitar } = require("./_guard.js");
+const { esRecurrente, esReferenciaPropia } = require("./_products.js");
 
 /**
  * Consulta una suscripción (preapproval) contra MercadoPago.
@@ -62,8 +63,8 @@ module.exports = async (req, res) => {
           error: "La suscripción todavía no está autorizada.", status: sub.status,
         });
       }
-      const [planSub, , emailSub] = String(sub.external_reference || "").split(":");
-      if (!planSub) return res.status(400).json({ error: "Referencia de suscripción inválida." });
+      const [planSub, modoSub, emailSub] = String(sub.external_reference || "").split(":");
+      if (!esRecurrente(`${planSub}:${modoSub}`)) return res.status(400).json({ error: "Referencia de suscripción inválida." });
 
       // mode "own_ai" y no "suscripcion": una suscripción es, por
       // definición del catálogo, licencia con API key propia del cliente
@@ -94,7 +95,7 @@ module.exports = async (req, res) => {
     }
 
     const [plan, mode, email] = String(payment.external_reference || "").split(":");
-    if (!plan || !mode) return res.status(400).json({ error: "Referencia de pago inválida." });
+    if (!esReferenciaPropia(plan, mode)) return res.status(400).json({ error: "Referencia de pago inválida." });
 
     const token = issueLicense({
       email: email || payment.payer?.email || "",

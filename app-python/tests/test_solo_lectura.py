@@ -35,10 +35,10 @@ def test(nombre):
     return deco
 
 
-def rechaza(sql):
+def rechaza(sql, motor=None):
     """True si la barrera bloquea ese SQL."""
     try:
-        asegurar_solo_lectura(sql)
+        asegurar_solo_lectura(sql, motor) if motor else asegurar_solo_lectura(sql)
         return False
     except SQLNoPermitido:
         return True
@@ -120,6 +120,76 @@ def _():
 @test("statements encadenados con ;")
 def _():
     assert rechaza("SELECT 1; DROP TABLE clientes")
+
+
+@test("un '--' o un '/*' adentro de un texto no tapa lo que viene después")
+def _():
+    # Se sacaban los comentarios ANTES que los textos: el '--' del literal
+    # borraba el resto y el DROP nunca se miraba. SQL Server lo ejecutaba.
+    assert rechaza("SELECT '--' DROP TABLE clientes", "sqlserver")
+    assert rechaza("SELECT '--'; DELETE FROM clientes", "postgres")
+    assert rechaza("SELECT '--', pg_read_file('/etc/passwd')", "postgres")
+    assert rechaza("SELECT '/*' DELETE FROM clientes --*/'", "sqlserver")
+    assert rechaza("SELECT '--' DROP TABLE clientes")          # y sin saber el motor
+
+
+@test("cada motor cita distinto: barra, dólar, comillas dobles, corchetes, comentarios")
+def _():
+    for sql, motor in (
+            (r"SELECT '\'', load_file('/x'), '1'", "mysql"),
+            (r"SELECT E'\'', pg_read_file('/x') --'", "postgres"),
+            ("SELECT $$'$$, pg_read_file('/x'), $$'$$", "postgres"),
+            ("SELECT 1 AS \"'\", pg_read_file('/x') AS \"'\"", "postgres"),
+            ("SELECT 1 AS ['] DROP TABLE t SELECT 1 AS [']", "sqlserver"),
+            ("SELECT /* /* */ ' */ 1; DROP TABLE t --'", "postgres"),
+            ("SELECT 1 /*! INTO OUTFILE '/x' */", "mysql"),
+            ("SELECT 1 --1 INTO OUTFILE '/x'", "mysql"),
+            (r"""SELECT U&"p\0067_read_file"('/x')""", "postgres")):
+        assert rechaza(sql, motor), f"{motor}: {sql}"
+
+
+@test("SQL Server encadena sin ';' y Postgres ejecuta SQL que va en un texto")
+def _():
+    assert rechaza("SELECT 1 SHUTDOWN", "sqlserver")
+    assert rechaza("SELECT 1 BACKUP DATABASE x TO DISK = 'y'", "sqlserver")
+    assert rechaza("SELECT query_to_xml('select 1', true, true, '')", "postgres")
+
+
+@test("lo legítimo sigue pasando con su motor")
+def _():
+    for sql, motor in (
+            ("SELECT a -- hola; drop\nFROM t", "postgres"),
+            ("SELECT [kill rate], [set] FROM t", "sqlserver"),
+            ("SELECT 'C:\\' AS ruta, b FROM t", "sqlserver"),
+            ("SELECT \"it's\" FROM t", "mysql"),
+            ("SELECT backup, kill FROM t", "mysql"),
+            ("SELECT 'it''s; drop' AS x", None)):
+        assert not rechaza(sql, motor), f"{motor}: {sql}"
+
+
+@test("el EXPLAIN del plan pasa por la misma barrera")
+def _():
+    # «EXPLAIN SELECT 1; DELETE …» ejecuta el DELETE: el plan mandaba al
+    # servidor cualquier SQL, también el que el validador había rechazado.
+    import esquema_visual
+
+    class Cursor:
+        corridas = []
+
+        def execute(self, q):
+            self.corridas.append(q)
+
+        def fetchall(self):
+            return []
+
+    class Cx:
+        motor = "postgres"
+        conn = type("C", (), {"cursor": staticmethod(Cursor)})()
+
+    esquema_visual.plan_de_ejecucion(Cx(), "SELECT 1; DELETE FROM clientes")
+    assert Cursor.corridas == []
+    esquema_visual.plan_de_ejecucion(Cx(), "SELECT 1")
+    assert len(Cursor.corridas) == 1
 
 
 @test("CTE modificador (pasa el prefijo WITH y el chequeo de statement único)")

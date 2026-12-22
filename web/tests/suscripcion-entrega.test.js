@@ -40,9 +40,10 @@ function resFalsa() {
   r.json = (b) => { r.body = b; return r; };
   return r;
 }
-const llamar = async (h, query) => {
+const llamar = async (h, query, ip) => {
   const res = resFalsa();
-  await h({ method: "GET", headers: { host: "mvsqlnlp.com" }, query }, res);
+  const headers = { host: "mvsqlnlp.com", ...(ip ? { "x-forwarded-for": ip } : {}) };
+  await h({ method: "GET", headers, query }, res);
   return res;
 };
 
@@ -97,6 +98,17 @@ const { verifyLicense } = require(path.join(API, "_license.js"));
       const r = await llamar(verificar, { preapproval_id: "abc123" });
       assert.strictEqual(r.statusCode, 200, `el plan ${plan} no entrega: ${JSON.stringify(r.body)}`);
       assert.strictEqual(verifyLicense(r.body.token).plan, plan);
+    }
+  });
+
+  await test("LA SUSCRIPCIÓN DE OTRO PRODUCTO de la misma cuenta NO emite licencia", async () => {
+    // La cuenta de MercadoPago cobra otros productos: su preapproval también
+    // vuelve "authorized", con su propia referencia.
+    for (const ref of ["mensual", "pro:1712000000000", "sub|pro|x@y.com", "implementacion:servicio:x@y.com", ""]) {
+      subFalsa = { id: "abc123", status: "authorized", external_reference: ref, payer_email: "x@y.com" };
+      const r = await llamar(verificar, { preapproval_id: "abc123" }, "81.81.81.81");
+      assert.strictEqual(r.statusCode, 400, `emitió licencia con la referencia «${ref}»`);
+      assert.ok(!r.body.token);
     }
   });
 
