@@ -4,9 +4,16 @@
 import os
 import sys
 import tempfile
+import types
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(AQUI))
+
+# El motor importa `requests` por los proveedores de IA; acá no se llama a ninguno y el CI no lo instala.
+try:
+    import requests  # noqa: F401
+except ImportError:
+    sys.modules.setdefault("requests", types.ModuleType("requests"))
 
 # Aislar los archivos de datos en un temporal antes de importar los módulos
 _tmp = tempfile.mkdtemp()
