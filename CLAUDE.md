@@ -149,9 +149,9 @@ repo y esto es lo que cambia acá:
 Mapa de módulos: 9 Docker → `servidor/` (`docker compose config` valida sin daemon) · 12 Vercel
 → `web/` · 4 Playwright → Chromium preinstalado · 18 CI/CD → `.github/workflows/`.
 
-Es una copia del skill del propietario con **un solo cambio**: en `references/casos-test.md` se
-sacó el nombre de un sistema interno de un empleador (el repo es público). Si lo actualizás
-copiando la carpeta encima, revisá que no vuelva.
+Es una copia del skill del propietario (29 módulos). Los cambios contra el original están en su
+`PROCEDENCIA.md`: entre ellos, los casos de prueba van sin nombres de sistemas internos de un
+empleador (el repo es público). Si lo actualizás copiando la carpeta encima, repetilos.
 
 ## Contexto / Compact
 
